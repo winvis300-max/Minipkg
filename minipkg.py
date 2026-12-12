@@ -246,7 +246,7 @@ class Yonetici:
             raise Hata(f"{self.a.repodir} has no enabled repositories")
         return liste
 
-    def pool(self, uzak=True):
+    def pool(self, uzak=True, yerel=()):
         pool = solv.Pool()
         pool.setdisttype(solv.Pool.DISTTYPE_RPM)  # Debian builds default to deb
         pool.setarch(platform.machine())
@@ -257,8 +257,26 @@ class Yonetici:
         if not pool.installed.add_rpmdb(solv.Repo.REPO_USE_ROOTDIR):
             raise Hata(f"cannot read the rpm database: {pool.errstr}")
         if uzak:
-            for d in self.depolar():
-                d.yukle(pool)
+            try:
+                for d in self.depolar():
+                    d.yukle(pool)
+            except Hata as e:
+                if not yerel:
+                    raise
+                # a local file may not need any repository at all
+                print(f"warning: repositories not fully loaded: {e}", file=sys.stderr)
+        self.yerel_paketler = []
+        if yerel:
+            repo = pool.add_repo("@commandline")
+            repo.appdata = {}  # solvable id -> file path
+            for yol in yerel:
+                if not os.path.isfile(yol):
+                    raise Hata(f"file not found: {yol}")
+                paket = repo.add_rpm(os.path.abspath(yol), 0)
+                if not paket:
+                    raise Hata(f"cannot read package: {yol}: {pool.errstr}")
+                repo.appdata[paket.id] = os.path.abspath(yol)
+                self.yerel_paketler.append(paket.id)
         pool.addfileprovides()
         pool.createwhatprovides()
         return pool
@@ -340,8 +358,11 @@ class Yonetici:
 
     def paketleri_indir(self, paketler):
         """Downloads up to 8 packages at once, then verifies them one by one."""
-        isler = []
+        isler, yerel = [], []
         for p in paketler:  # libsolv is only touched from the main thread
+            if p.repo.name == "@commandline":
+                yerel.append(self.yerel_denetle(p.repo.appdata[p.id]))
+                continue
             depo = p.repo.appdata
             yer, _ = p.lookup_location()
             toplam = p.lookup_checksum(solv.SOLVABLE_CHECKSUM)
@@ -366,7 +387,7 @@ class Yonetici:
                     for g in concurrent.futures.as_completed(gorevler):
                         g.result()  # re-raise download errors
 
-        return [self.paket_denetle(depo, hedef, algo, ozet)
+        return yerel + [self.paket_denetle(depo, hedef, algo, ozet)
                 for depo, _, hedef, algo, ozet, _ in isler]
 
     @staticmethod
@@ -380,16 +401,27 @@ class Yonetici:
                 if i == len(yansilar) - 1:
                     raise
 
+    def yerel_denetle(self, yol):
+        if not self.a.nogpgcheck:
+            try:
+                self.imza_denetle(yol)
+            except Hata as e:
+                raise Hata(f"{e} (use --nogpgcheck if you trust the file)")
+        return yol
+
+    def imza_denetle(self, yol):
+        s = subprocess.run(["rpmkeys", "--root", self.root, "--checksig", str(yol)],
+                           capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        if s.returncode or "signatures OK" not in s.stdout:
+            raise Hata(f"GPG signature verification failed: {Path(yol).name}")
+
     def paket_denetle(self, depo, hedef, algo, ozet):
         dogrula(hedef, algo, ozet)
         if depo.gpg:
             for k in depo.anahtarlar:  # only local distribution keys
                 if k.startswith("file://") and Path(k[7:]).exists():
                     self.calistir(["rpmkeys", "--root", self.root, "--import", k[7:]])
-            s = subprocess.run(["rpmkeys", "--root", self.root, "--checksig", str(hedef)],
-                               capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
-            if s.returncode or "signatures OK" not in s.stdout:
-                raise Hata(f"GPG signature verification failed: {hedef.name}")
+            self.imza_denetle(hedef)
         return str(hedef.resolve())
 
     @staticmethod
@@ -403,10 +435,13 @@ class Yonetici:
             d.guncelle()
 
     def install(self):
-        pool = self.pool()
-        isler = []
+        yerel = [ad for ad in self.a.package if ad.endswith(".rpm")]
+        pool = self.pool(yerel=yerel)
+        isler = [pool.Job(solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE, i)
+                 for i in self.yerel_paketler]
         for ad in self.a.package:
-            isler += self.sec(pool, ad).jobs(solv.Job.SOLVER_INSTALL)
+            if ad not in yerel:
+                isler += self.sec(pool, ad).jobs(solv.Job.SOLVER_INSTALL)
         self.uygula(self.coz(pool, isler))
 
     def remove(self):
@@ -447,6 +482,8 @@ def main():
     ap.add_argument("--repodir", default="/etc/yum.repos.d")
     ap.add_argument("--cache", default="/var/cache/minipkg")
     ap.add_argument("--releasever", help="override $releasever")
+    ap.add_argument("--nogpgcheck", action="store_true",
+                    help="skip the signature check for local .rpm files")
     ap.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     alt = ap.add_subparsers(dest="command", required=True)
     for k in ("update", "upgrade", "list"):
